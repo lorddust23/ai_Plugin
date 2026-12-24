@@ -80,8 +80,8 @@ namespace AutoSeekToggle
 
                 foreach (MonoBehaviour component in all)
                 {
-                    if (component == null || !component.gameObject.scene.IsValid())
-                        continue;
+                 if (component == null || string.IsNullOrEmpty(component.gameObject.scene.name))
+    continue;
 
                     string typeName = component.GetType().FullName;
                     if (typeName == KoboldTypeName)
