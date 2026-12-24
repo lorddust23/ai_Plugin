@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
 using Photon.Pun;
@@ -7,7 +6,7 @@ using UnityEngine;
 
 namespace AutoSeekToggle
 {
-    [BepInPlugin("com.lorddust.autoseektoggle", "AutoSeek Toggle", "1.0.0")]
+    [BepInPlugin("com.lorddust.autoseektoggle", "AutoSeek Toggle", "1.0.1")]
     public sealed class Plugin : BaseUnityPlugin
     {
         private const int AutoSeekFlag = 1;
@@ -16,10 +15,12 @@ namespace AutoSeekToggle
         private static FieldInfo autoPenetrateField;
         private bool autoSeekEnabled = true;
         private float nextScanTime;
+        private bool startupDiagnosticsWritten;
 
         private void Awake()
         {
-            Logger.LogInfo("AutoSeek Toggle loaded. Press F4 to toggle AutoSeek for your local Kobold.");
+            Logger.LogInfo("Penetration Control loaded. Press F4 to toggle AutoSeek.");
+            LogLocalPlayerInfo();
         }
 
         private void Update()
@@ -27,11 +28,11 @@ namespace AutoSeekToggle
             if (Input.GetKeyDown(KeyCode.F4))
             {
                 autoSeekEnabled = !autoSeekEnabled;
-                ApplyToLocalPenetrators();
-                Logger.LogInfo("Local AutoSeek: " + (autoSeekEnabled ? "ON" : "OFF"));
+                int changed = ApplyToLocalPenetrators();
+                Logger.LogInfo("Penetration Control: AutoSeek " +
+                    (autoSeekEnabled ? "ON" : "OFF") + ". Updated components: " + changed);
             }
 
-            // Re-scan periodically so newly spawned/recreated local Penetrators inherit the setting.
             if (Time.unscaledTime >= nextScanTime)
             {
                 nextScanTime = Time.unscaledTime + 1.0f;
@@ -39,66 +40,142 @@ namespace AutoSeekToggle
             }
         }
 
-        private void ApplyToLocalPenetrators()
+        private void LogLocalPlayerInfo()
         {
-            MonoBehaviour[] components;
             try
             {
-                components = Resources.FindObjectsOfTypeAll<MonoBehaviour>();
+                Player localPlayer = PhotonNetwork.LocalPlayer;
+                Logger.LogInfo("Photon state: InRoom=" + PhotonNetwork.InRoom +
+                    ", LocalPlayer=" + (localPlayer != null));
+
+                if (localPlayer == null)
+                    return;
+
+                object tagObject = localPlayer.TagObject;
+                Logger.LogInfo("LocalPlayer.TagObject=" +
+                    (tagObject == null ? "null" : tagObject.GetType().FullName));
             }
             catch (Exception ex)
             {
-                Logger.LogWarning("Could not scan components: " + ex.Message);
-                return;
+                Logger.LogWarning("Could not inspect local player: " + ex.Message);
             }
+        }
 
+        private int ApplyToLocalPenetrators()
+        {
+            GameObject localKoboldObject = GetLocalKoboldObject();
             int changed = 0;
-            foreach (MonoBehaviour component in components)
+
+            if (localKoboldObject != null)
             {
-                if (component == null || component.GetType().FullName != PenetratorTypeName)
-                    continue;
+                MonoBehaviour[] components = localKoboldObject.GetComponentsInChildren<MonoBehaviour>(true);
+                int found = 0;
 
-                // Exclude prefab/assets and only touch a component owned by this client.
-                if (!component.gameObject.scene.isLoaded) 
-                    continue;
+                foreach (MonoBehaviour component in components)
+                {
+                    if (component == null || component.GetType().FullName != PenetratorTypeName)
+                        continue;
 
-                PhotonView view = component.GetComponentInParent<PhotonView>();
-                if (view == null || !view.IsMine)
-                    continue;
+                    found++;
+                    if (component.gameObject.scene.isLoaded && SetAutoSeek(component, autoSeekEnabled))
+                        changed++;
+                }
 
-                if (SetAutoSeek(component, autoSeekEnabled))
-                    changed++;
+                if (!startupDiagnosticsWritten)
+                {
+                    Logger.LogInfo("Local Kobold found: " + localKoboldObject.name +
+                        ". Penetrator components found: " + found);
+                    startupDiagnosticsWritten = true;
+                }
+
+                return changed;
             }
 
-            if (changed > 0)
-                Logger.LogDebug("Applied AutoSeek=" + autoSeekEnabled + " to " + changed + " local Penetrator(s).");
+            // Multiplayer fallback: only touch Penetrators whose PhotonView belongs to this client.
+            if (PhotonNetwork.InRoom)
+            {
+                MonoBehaviour[] allComponents = Resources.FindObjectsOfTypeAll<MonoBehaviour>();
+                int foundOwned = 0;
+
+                foreach (MonoBehaviour component in allComponents)
+                {
+                    if (component == null || component.GetType().FullName != PenetratorTypeName ||
+                        !component.gameObject.scene.isLoaded)
+                        continue;
+
+                    PhotonView view = component.GetComponentInParent<PhotonView>();
+                    if (view == null || !view.IsMine)
+                        continue;
+
+                    foundOwned++;
+                    if (SetAutoSeek(component, autoSeekEnabled))
+                        changed++;
+                }
+
+                if (!startupDiagnosticsWritten)
+                {
+                    Logger.LogInfo("Local Kobold TagObject was unavailable. Owned Penetrators found: " + foundOwned);
+                    startupDiagnosticsWritten = true;
+                }
+            }
+            else if (!startupDiagnosticsWritten)
+            {
+                Logger.LogWarning("No local Kobold reference was found in single-player. " +
+                    "No NPCs or unverified objects were modified.");
+                startupDiagnosticsWritten = true;
+            }
+
+            return changed;
+        }
+
+        private GameObject GetLocalKoboldObject()
+        {
+            try
+            {
+                Player localPlayer = PhotonNetwork.LocalPlayer;
+                if (localPlayer == null || localPlayer.TagObject == null)
+                    return null;
+
+                GameObject taggedObject = localPlayer.TagObject as GameObject;
+                if (taggedObject != null)
+                    return taggedObject;
+
+                Component taggedComponent = localPlayer.TagObject as Component;
+                return taggedComponent != null ? taggedComponent.gameObject : null;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("Could not get local Kobold: " + ex.Message);
+                return null;
+            }
         }
 
         private bool SetAutoSeek(MonoBehaviour component, bool enabled)
         {
             try
             {
-                if (autoPenetrateField == null || autoPenetrateField.DeclaringType != component.GetType())
+                Type componentType = component.GetType();
+                if (autoPenetrateField == null || autoPenetrateField.DeclaringType != componentType)
                 {
-                    autoPenetrateField = component.GetType().GetField(
+                    autoPenetrateField = componentType.GetField(
                         "autoPenetrate",
                         BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
                 }
 
                 if (autoPenetrateField == null || !autoPenetrateField.FieldType.IsEnum)
                 {
-                    Logger.LogWarning("Could not find the Penetrator autoPenetrate enum field.");
+                    Logger.LogWarning("Could not find the Penetrator autoPenetrate enum field on " +
+                        componentType.FullName);
                     return false;
                 }
 
-                object currentValue = autoPenetrateField.GetValue(component);
-                int flags = Convert.ToInt32(currentValue);
+                int flags = Convert.ToInt32(autoPenetrateField.GetValue(component));
                 int newFlags = enabled ? (flags | AutoSeekFlag) : (flags & ~AutoSeekFlag);
-
                 if (flags == newFlags)
                     return false;
 
-                autoPenetrateField.SetValue(component, Enum.ToObject(autoPenetrateField.FieldType, newFlags));
+                autoPenetrateField.SetValue(component,
+                    Enum.ToObject(autoPenetrateField.FieldType, newFlags));
                 return true;
             }
             catch (Exception ex)
