@@ -59,7 +59,7 @@ namespace AutoSeekToggle
                     continue;
 
                 // Exclude prefab/assets and only touch a component owned by this client.
-                if (!component.gameObject.scene.IsValid())
+                if (!component.gameObject.scene.isLoaded) 
                     continue;
 
                 PhotonView view = component.GetComponentInParent<PhotonView>();
