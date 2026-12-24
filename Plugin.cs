@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using BepInEx;
 using Photon.Pun;
+using Photon.Realtime;
 using UnityEngine;
 
 namespace AutoSeekToggle
